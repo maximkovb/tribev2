@@ -17,8 +17,8 @@ import pandas as pd
 from scipy.stats import spearmanr
 from sklearn.model_selection import GroupKFold
 
-from .baselines import ADD_BLOCKS, BASE_BLOCKS, MODEL_BLOCKS, make_head
-from .feature_store import select_X
+from .baselines import make_head
+from .feature_store import block_columns, select_X
 
 
 def spearman(y: np.ndarray, yhat: np.ndarray) -> float:
@@ -70,8 +70,12 @@ class PilotResult:
     n_clips: int
     n_creators: int
     per_model_spearman: dict[str, float]
-    headline_delta: float
-    headline_ci: tuple[float, float]
+    model_order: list[str]
+    headline_full: str | None  # full model name (e.g. "B3"); None if no neural block
+    headline_base: str | None  # baseline name (e.g. "B0+B1" or "B0"); None if no neural block
+    headline_delta: float | None
+    headline_ci: tuple[float, float] | None
+    perm_model: str  # which model the permutation test scored
     perm_spearman: float
     perm_pvalue: float
     verdict: list[str] = field(default_factory=list)
@@ -137,6 +141,12 @@ def permutation_test(
     return observed, p_value, null
 
 
+# Region of practical equivalence: |ΔSpearman| below this is treated as "no
+# effect" rather than a real gain/loss, so a negligible bootstrap CI that lands
+# a hair off zero is not mis-reported as HURT/PASS.
+PRACTICAL_MARGIN = 0.02
+
+
 def evaluate(
     df: pd.DataFrame,
     knobs: dict,
@@ -145,24 +155,61 @@ def evaluate(
     n_perm: int = 200,
     seed: int = 0,
 ) -> PilotResult:
-    oof = {name: grouped_oof(df, blocks, n_splits) for name, blocks in MODEL_BLOCKS.items()}
-    # B3 = baseline stacked with the neural block on the baseline's residual.
-    oof["B3"] = stacked_oof(df, BASE_BLOCKS, ADD_BLOCKS, n_splits)
+    """Score whichever blocks are present.
+
+    * b0 only (real data, no GPU yet) -> metadata baseline + chance test.
+    * b0,b1,b2 (full) -> the incremental headline: B3 = baseline stacked with the
+      neural block on the baseline's residual, vs the baseline.
+    """
+    present = [b for b in ("b0", "b1", "b2") if block_columns(df, [b])]
+    if not present:
+        raise ValueError("feature store has no b0/b1/b2 columns to evaluate")
+    base_blocks = [b for b in ("b0", "b1") if b in present]
+    can_headline = "b2" in present and bool(base_blocks)
+
+    models: dict[str, list[str]] = {}
+    for block, name in (("b0", "B0"), ("b1", "B1"), ("b2", "B2")):
+        if block in present:
+            models[name] = [block]
+    base_name = "+".join(b.upper() for b in base_blocks) if base_blocks else None
+    if base_name and base_name not in models:
+        models[base_name] = base_blocks
+
+    oof = {name: grouped_oof(df, blocks, n_splits) for name, blocks in models.items()}
+    if can_headline:
+        oof["B3"] = stacked_oof(df, base_blocks, ["b2"], n_splits)
+
     y = df["y"].to_numpy(dtype=np.float64)
     per_model = {name: spearman(y, o) for name, o in oof.items()}
+    order = [n for n in ["B0", "B1", "B2", base_name, "B3"] if n in per_model]
+    seen: set[str] = set()
+    model_order = [n for n in order if not (n in seen or seen.add(n))]
 
-    delta, ci = bootstrap_delta_spearman(df, oof["B3"], oof["B0+B1"], n_boot, seed)
-    perm_obs, perm_p, _ = permutation_test(
-        df, lambda d: stacked_oof(d, BASE_BLOCKS, ADD_BLOCKS, n_splits), n_perm, seed
-    )
+    if can_headline:
+        delta, ci = bootstrap_delta_spearman(df, oof["B3"], oof[base_name], n_boot, seed)
+        perm_model, perm_blocks = "B3", None  # perm uses the stacked predictor
+        perm_fn = lambda d: stacked_oof(d, base_blocks, ["b2"], n_splits)  # noqa: E731
+        headline_full, headline_base = "B3", base_name
+    else:
+        delta, ci = None, None
+        perm_model = base_name or model_order[0]
+        perm_blocks = models[perm_model]
+        perm_fn = lambda d: grouped_oof(d, perm_blocks, n_splits)  # noqa: E731
+        headline_full = headline_base = None
+
+    perm_obs, perm_p, _ = permutation_test(df, perm_fn, n_perm, seed)
 
     result = PilotResult(
         knobs=knobs,
         n_clips=len(df),
         n_creators=int(df["creator_id"].nunique()),
         per_model_spearman=per_model,
+        model_order=model_order,
+        headline_full=headline_full,
+        headline_base=headline_base,
         headline_delta=delta,
         headline_ci=ci,
+        perm_model=perm_model,
         perm_spearman=perm_obs,
         perm_pvalue=perm_p,
     )
@@ -170,43 +217,43 @@ def evaluate(
     return result
 
 
-# Region of practical equivalence: |ΔSpearman| below this is treated as "no
-# effect" rather than a real gain/loss, so a negligible bootstrap CI that lands
-# a hair off zero is not mis-reported as HURT/PASS.
-PRACTICAL_MARGIN = 0.02
-
-
 def _verdict(r: PilotResult) -> list[str]:
     lines: list[str] = []
-    lo, hi = r.headline_ci
     eps = PRACTICAL_MARGIN
     beats_chance = r.perm_pvalue < 0.05
-    beats_b0 = r.per_model_spearman["B3"] > r.per_model_spearman["B0"]
-
     lines.append(
-        f"B3 beats chance: {'YES' if beats_chance else 'NO'} "
+        f"{r.perm_model} beats chance: {'YES' if beats_chance else 'NO'} "
         f"(permutation p = {r.perm_pvalue:.3f})"
     )
+    if r.headline_delta is None:
+        lines.append(
+            f"No neural (B2) features present — reporting the {r.perm_model} baseline only. "
+            "Add Tribe features via Stage-1 to test the brain's incremental value."
+        )
+        return lines
+
+    lo, hi = r.headline_ci
     ci_str = f"[{lo:+.3f}, {hi:+.3f}]"
+    base = r.headline_base
     if lo > eps:
         lines.append(
-            "PASS the real bar: neural features add incremental value over "
-            f"metadata+embeddings (ΔSpearman 95% CI {ci_str} above the ±{eps} margin)."
+            f"PASS the real bar: neural features add incremental value over {base} "
+            f"(ΔSpearman 95% CI {ci_str} above the ±{eps} margin)."
         )
     elif hi < -eps:
         lines.append(
-            f"Neural features HURT relative to metadata+embeddings (ΔSpearman CI {ci_str} "
-            "meaningfully below 0) — check the pipeline."
+            f"Neural features HURT relative to {base} (ΔSpearman CI {ci_str} meaningfully "
+            "below 0) — check the pipeline."
         )
     else:
         lines.append(
-            "Neural features add NO incremental value over their own inputs "
-            f"(ΔSpearman ≈ 0, CI {ci_str} within the ±{eps} practical margin) — the "
-            "design's null. On real data this would say: use the embeddings directly, "
+            f"Neural features add NO incremental value over {base} (ΔSpearman ≈ 0, CI {ci_str} "
+            f"within the ±{eps} margin). On real data: use the embeddings/metadata directly, "
             "drop the brain step."
         )
-    if not beats_b0:
-        lines.append("Note: B3 does not beat the metadata-only prior (B0) — content signal is weak.")
+    if "B0" in r.per_model_spearman and r.headline_full in r.per_model_spearman:
+        if r.per_model_spearman[r.headline_full] <= r.per_model_spearman["B0"]:
+            lines.append("Note: the full model does not beat the metadata-only prior (B0) — content signal is weak.")
     return lines
 
 
@@ -214,22 +261,33 @@ def format_report(r: PilotResult) -> str:
     w = 64
     out = ["=" * w, "TRIBE STAGE-2 VIRALITY PILOT — RESULTS", "=" * w]
     out.append(
-        f"dataset: {r.n_clips} clips / {r.n_creators} creators   backend: {r.knobs.get('backend')}"
+        f"dataset: {r.n_clips} clips / {r.n_creators} creators   backend: {r.knobs.get('backend', '?')}"
     )
-    knob_str = ", ".join(
-        f"{k}={r.knobs[k]}" for k in ("signal_strength", "b2_unique_signal", "label_noise", "seed")
-        if k in r.knobs
-    )
-    out.append(f"knobs:   {knob_str}")
+    knob_str = ", ".join(f"{k}={v}" for k, v in r.knobs.items() if k != "backend")
+    if knob_str:
+        out.append(f"knobs:   {knob_str}")
     out.append("-" * w)
     out.append("Out-of-fold Spearman (grouped by creator):")
-    for name in ("B0", "B1", "B2", "B0+B1", "B3"):
+    for name in r.model_order:
         out.append(f"    {name:<7} {r.per_model_spearman[name]:+.3f}")
     out.append("-" * w)
-    lo, hi = r.headline_ci
-    out.append("HEADLINE — incremental value of the brain step:")
-    out.append(f"    ΔSpearman(B3 − B0+B1) = {r.headline_delta:+.3f}  95% CI [{lo:+.3f}, {hi:+.3f}]")
-    out.append(f"    B3 vs chance: Spearman={r.perm_spearman:+.3f}, permutation p={r.perm_pvalue:.3f}")
+    if r.headline_delta is not None:
+        lo, hi = r.headline_ci
+        out.append("HEADLINE — incremental value of the brain step:")
+        out.append(
+            f"    ΔSpearman({r.headline_full} − {r.headline_base}) = {r.headline_delta:+.3f}  "
+            f"95% CI [{lo:+.3f}, {hi:+.3f}]"
+        )
+        out.append(
+            f"    {r.perm_model} vs chance: Spearman={r.perm_spearman:+.3f}, "
+            f"permutation p={r.perm_pvalue:.3f}"
+        )
+    else:
+        out.append("BASELINE (no neural features yet):")
+        out.append(
+            f"    {r.perm_model} Spearman={r.perm_spearman:+.3f}, "
+            f"permutation p={r.perm_pvalue:.3f}"
+        )
     out.append("-" * w)
     out.append("VERDICT:")
     for line in r.verdict:

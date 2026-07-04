@@ -6,8 +6,9 @@ Two backends behind one interface so the real model is a drop-in:
   correctly-shaped ``(T, n_vertices)`` array seeded by ``clip_id`` and injects
   *known* synthetic signal into the a-priori ROIs, so you can validate the whole
   Stage-2 inferential machinery end-to-end on CPU.
-* ``RealTribeBackend`` — a documented stub.  Fill in the three marked lines on a
-  GPU box (Colab first) and everything downstream is unchanged.
+* ``RealTribeBackend`` — runs the actual model via the documented public API
+  (``get_events_dataframe`` -> ``predict``).  Needs a GPU (run it in Colab); the
+  harness downstream is unchanged.
 
 The mock backend intentionally has access to a clip's hidden latent factors
 (``_q_shared`` / ``_q_unique``); that is the point of a synthetic validator — we
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -51,6 +53,7 @@ class TribeFeatureExtractor(ABC):
     """
 
     def __init__(self, feature_mode: str = DEFAULT_FEATURE_MODE, base_seed: int = 0):
+        self.feature_mode = feature_mode
         self.full_atlas: list[Roi] = roi_atlas()
         self.feat_atlas: list[Roi] = feature_rois(feature_mode, self.full_atlas)
         self.base_seed = base_seed
@@ -90,38 +93,57 @@ class MockTribeBackend(TribeFeatureExtractor):
         return raw
 
 
+# Map a media file extension to the get_events_dataframe keyword it belongs to.
+_SUFFIX_KWARG = {
+    **{s: "video_path" for s in (".mp4", ".avi", ".mkv", ".mov", ".webm")},
+    **{s: "audio_path" for s in (".wav", ".mp3", ".flac", ".ogg")},
+    **{s: "text_path" for s in (".txt",)},
+}
+
+
 class RealTribeBackend(TribeFeatureExtractor):
-    """Adapter to the actual Tribe V2 model. Run on a GPU (Colab first).
+    """Adapter to the actual Tribe V2 model (GPU required; run in Colab).
 
-    Implement the three marked steps and this class becomes a drop-in for
-    ``MockTribeBackend`` with no other change to the harness.  Sketch::
+    Drop-in for :class:`MockTribeBackend` — same ``extract(clip) -> vector``
+    interface — but the vector now comes from real simulated brain activity.
 
-        from tribev2 import TribeModel
-        from tribev2.utils import summarize_by_roi
+    Parameters
+    ----------
+    model :
+        A loaded ``TribeModel`` (``TribeModel.from_pretrained("facebook/tribev2")``).
+    media_column :
+        Column of the clip row holding the path/URL to the media file.
 
-        class RealTribeBackend(TribeFeatureExtractor):
-            def __init__(self, model, **kw):
-                super().__init__(**kw)
-                self._model = model            # TribeModel.from_pretrained(...)
-
-            def predict_raw(self, clip):
-                # 1. build events for the clip's media file
-                events = self._model.get_events_dataframe(video_path=clip["path"])
-                # 2. run inference -> (n_kept_segments, n_vertices)
-                preds, _segments = self._model.predict(events)
-                return preds
-
-    To match the a-priori ROI set exactly, override ``extract`` to route
-    ``preds`` through ``summarize_by_roi`` (cortex) / the subcortical mask
-    instead of the mock atlas, then apply the same temporal stats.
+    Notes
+    -----
+    ``extract`` reduces the model's cortical output with a *positional* atlas so
+    the pipeline runs end-to-end immediately.  For anatomically-labelled a-priori
+    ROIs (VMPFC, precuneus, …) reduce ``preds`` with
+    ``tribev2.utils.summarize_by_roi`` and select the a-priori HCP labels instead
+    — see ``stage1_extract.py``.  The public ``get_events_dataframe`` / ``predict``
+    calls below are the stable, documented API; validate once on a GPU.
     """
 
-    def predict_raw(self, clip: pd.Series) -> np.ndarray:  # pragma: no cover
-        raise NotImplementedError(
-            "RealTribeBackend is a stub. Implement predict_raw() on a GPU box "
-            "using TribeModel.from_pretrained(...).predict(...). See the class "
-            "docstring. The mock backend runs everything else on CPU."
-        )
+    def __init__(self, model, media_column: str = "media_path",
+                 feature_mode: str = DEFAULT_FEATURE_MODE, base_seed: int = 0):
+        super().__init__(feature_mode, base_seed)
+        self._model = model
+        self.media_column = media_column
+
+    def predict_raw(self, clip: pd.Series) -> np.ndarray:  # pragma: no cover - needs GPU
+        media = str(clip[self.media_column])
+        suffix = Path(media).suffix.lower()
+        if suffix not in _SUFFIX_KWARG:
+            raise ValueError(f"unsupported media type {suffix!r} for {media!r}")
+        events = self._model.get_events_dataframe(**{_SUFFIX_KWARG[suffix]: media})
+        preds, _segments = self._model.predict(events)
+        return np.asarray(preds, dtype=np.float64)
+
+    def extract(self, clip: pd.Series) -> np.ndarray:  # pragma: no cover - needs GPU
+        preds = self.predict_raw(clip)  # (n_timesteps, n_vertices)
+        atlas = roi_atlas(n_vertices=preds.shape[1])
+        feat = feature_rois(self.feature_mode, atlas)
+        return reduce_to_features(preds, feat)
 
 
 def get_extractor(backend: str = "mock", **kwargs) -> TribeFeatureExtractor:

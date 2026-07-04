@@ -17,7 +17,12 @@ from pathlib import Path
 from .datasets import generate_synthetic_dataset
 from .evaluation import PilotResult, evaluate, format_report
 from .extractor import get_extractor
-from .feature_store import build_feature_store, read_feature_store, write_feature_store
+from .feature_store import (
+    assemble_real_store,
+    build_feature_store,
+    read_feature_store,
+    write_feature_store,
+)
 
 
 def run(
@@ -61,6 +66,48 @@ def run(
     )
 
 
+def run_real(
+    clips,
+    neural_path: str | Path | None = None,
+    n_splits: int = 5,
+    n_boot: int = 1000,
+    n_perm: int = 200,
+    seed: int = 0,
+    label_metric: str | None = None,
+) -> PilotResult:
+    """Run the pilot on **real** content.
+
+    ``clips`` is a CSV path or DataFrame (raw, or already run through
+    ``collect.ingest_*``). ``neural_path`` points at the parquet of Tribe
+    features written by the GPU Stage-1 job; omit it for the GPU-free
+    metadata-only baseline.
+    """
+    if isinstance(clips, (str, Path)):
+        from .collect import ingest_csv
+
+        clips = ingest_csv(clips, primary_metric=label_metric)
+    elif "y" not in clips.columns:
+        from .collect import ingest_dataframe
+
+        clips = ingest_dataframe(clips, primary_metric=label_metric)
+
+    n_creators = int(clips["creator_id"].nunique())
+    if n_creators < 2:
+        raise ValueError(
+            f"need >=2 creators for grouped cross-validation, got {n_creators}. "
+            "Collect content from multiple creators."
+        )
+    n_splits = min(n_splits, n_creators)
+
+    neural_df = read_feature_store(neural_path) if neural_path else None
+    store = assemble_real_store(clips, neural_df)
+
+    knobs = {"backend": "real" if neural_df is not None else "metadata-only"}
+    if "label_metric" in clips.columns and len(clips):
+        knobs["label"] = str(clips["label_metric"].iloc[0])
+    return evaluate(store, knobs, n_splits=n_splits, n_boot=n_boot, n_perm=n_perm, seed=seed)
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Tribe Stage-2 virality pilot (synthetic)")
     p.add_argument("--n-creators", type=int, default=20)
@@ -74,21 +121,39 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--n-boot", type=int, default=1000)
     p.add_argument("--n-perm", type=int, default=200)
     p.add_argument("--store-path", type=str, default=None)
+    # --- real-data mode ---
+    p.add_argument("--real-csv", type=str, default=None,
+                   help="Run on real content from this CSV (see collect.write_template_csv)")
+    p.add_argument("--neural-parquet", type=str, default=None,
+                   help="Tribe features from the GPU Stage-1 job; omit for metadata-only baseline")
+    p.add_argument("--label-metric", type=str, default=None,
+                   help="Which engagement rate to predict (e.g. shares_rate); default: best available")
     args = p.parse_args(argv)
 
-    result = run(
-        n_creators=args.n_creators,
-        clips_per_creator=args.clips_per_creator,
-        signal_strength=args.signal_strength,
-        b2_unique_signal=args.b2_unique_signal,
-        label_noise=args.label_noise,
-        seed=args.seed,
-        backend=args.backend,
-        n_splits=args.n_splits,
-        n_boot=args.n_boot,
-        n_perm=args.n_perm,
-        store_path=args.store_path,
-    )
+    if args.real_csv:
+        result = run_real(
+            args.real_csv,
+            neural_path=args.neural_parquet,
+            n_splits=args.n_splits,
+            n_boot=args.n_boot,
+            n_perm=args.n_perm,
+            seed=args.seed,
+            label_metric=args.label_metric,
+        )
+    else:
+        result = run(
+            n_creators=args.n_creators,
+            clips_per_creator=args.clips_per_creator,
+            signal_strength=args.signal_strength,
+            b2_unique_signal=args.b2_unique_signal,
+            label_noise=args.label_noise,
+            seed=args.seed,
+            backend=args.backend,
+            n_splits=args.n_splits,
+            n_boot=args.n_boot,
+            n_perm=args.n_perm,
+            store_path=args.store_path,
+        )
     print(format_report(result))
 
 

@@ -82,10 +82,10 @@ def test_reduce_to_features_ordering():
     np.testing.assert_allclose(vec, 0.0)  # flat input -> all stats zero
 
 
-def test_get_extractor_real_stub_raises():
-    be = get_extractor("real")
-    with pytest.raises(NotImplementedError):
-        be.predict_raw(_clip())
+def test_get_extractor_real_requires_model():
+    # RealTribeBackend now runs the actual model, so it requires one.
+    with pytest.raises(TypeError):
+        get_extractor("real")
 
 
 def test_build_b0_b1_shapes():
