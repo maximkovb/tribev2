@@ -73,9 +73,20 @@ You can already get a real result with **no GPU** — the metadata-only baseline
 python -m virality_pilot.run_pilot --real-csv clips.csv
 ```
 
-**2. Extract brain features (GPU — Colab).** Run `stage1_extract.py` on a GPU to
-produce `neural_features.parquet` (see its header for the Colab commands). This
-uses `RealTribeBackend`, which calls the documented
+**2. Extract brain features (GPU — Colab).** Easiest path is the
+[one-click Colab notebook](../notebooks/tribe_stage1_colab.ipynb) — open it in
+Colab straight from GitHub and run the cells top to bottom:
+
+```
+https://colab.research.google.com/github/maximkovb/tribev2/blob/claude/virality-prediction-tribev2-vnzcqs/notebooks/tribe_stage1_colab.ipynb
+```
+
+It installs the stack, signs you into Hugging Face (Tribe's text encoder,
+Llama-3.2-3B, is gated), takes either an uploaded `clips.csv` + media or a list
+of YouTube URLs, writes `neural_features.parquet`, and can score it on the spot.
+
+The scriptable equivalent is `stage1_extract.py` (see its header for the Colab
+commands). Both use `RealTribeBackend`, which calls the documented
 `TribeModel.from_pretrained("facebook/tribev2")` → `get_events_dataframe` →
 `predict`. For anatomically-labelled a-priori ROIs, reduce `predict()`'s output
 with `tribev2.utils.summarize_by_roi` (and the subcortical mask for
